@@ -11,25 +11,29 @@ const HEADERS = {
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
 };
 
-// 1. RSS Destekleyen Kaynaklar
+// 1. Güvenilir RSS Kaynakları
 const FEEDS = [
-  { name: "SALTO-YOUTH", url: "https://www.salto-youth.net/tools/european-training-calendar/rss/", isTrSource: false },
-  { name: "Opportunities for Youth", url: "https://opportunitiesforyouth.org/feed/", isTrSource: false },
-  { name: "Erasmus+ Türkiye", url: "https://erasmusplusturkiye.com/feed/", isTrSource: true },
+  {
+    name: "Opportunities for Youth",
+    url: "https://opportunitiesforyouth.org/feed/",
+    isTrSource: false,
+  },
+  {
+    name: "Google News (TR Erasmus+)",
+    url: "https://news.google.com/rss/search?q=%22erasmus%2B%22+(%22gen%C3%A7lik+de%C4%9Fi%C5%9Fimi%22+OR+%22kat%C4%B1l%C4%B1mc%C4%B1+%C3%A7a%C4%9Fr%C4%B1s%C4%B1%22)&hl=tr&gl=TR&ceid=TR:tr",
+    isTrSource: true,
+  },
+  {
+    name: "Google News (EN Youth Exchange TR)",
+    url: "https://news.google.com/rss/search?q=%22youth+exchange%22+(%22turkey%22+OR+%22turkiye%22)+erasmus&hl=en-US&gl=US&ceid=US:en",
+    isTrSource: true,
+  },
 ];
 
-// 2. RSS Olmayan Türk Dernek Siteleri
+// 2. İstersen kendi takip ettiğin derneklerin tarayıcıdan kopyaladığın güncel duyuru linklerini buraya ekleyebilirsin
 const HTML_SITES = [
-  {
-    name: "Pi Gençlik Derneği",
-    url: "https://www.pigenclikdernegi.org/duyurular/",
-    selector: "h2 a, h3 a, .entry-title a",
-  },
-  {
-    name: "Sistem ve Jenerasyon",
-    url: "https://www.systemandgeneration.com/tr/duyurular",
-    selector: "h2 a, h3 a, .post-title a",
-  },
+  // Örnek format:
+  // { name: "Dernek Adı", url: "https://dernek-sitesi.org/duyurular", selector: "h2 a, h3 a" }
 ];
 
 const PROJECT_KEYWORDS = [
@@ -37,7 +41,7 @@ const PROJECT_KEYWORDS = [
   "gençlik değişimi", "eğitim kursu", "erasmus+", "katılımcı çağrısı",
 ];
 
-const TR_KEYWORDS = ["turkey", "türkiye", "turkiye", "programme countries", "erasmus+ youth"];
+const TR_KEYWORDS = ["turkey", "türkiye", "turkiye", "programme countries", "erasmus+ youth", "europe"];
 
 function loadSeen() {
   if (fs.existsSync(STATE_FILE)) {
@@ -72,6 +76,7 @@ async function sendTelegram(message) {
       parse_mode: "HTML",
       disable_web_page_preview: false,
     }),
+    signal: AbortSignal.timeout(15000),
   });
   if (!resp.ok) {
     throw new Error(`Telegram hata: ${resp.status} ${await resp.text()}`);
@@ -79,13 +84,15 @@ async function sendTelegram(message) {
 }
 
 async function scrapeRssFeeds(seen) {
-  const parser = new Parser();
+  const parser = new Parser({ timeout: 15000 });
   let newCount = 0;
 
   for (const feedInfo of FEEDS) {
     try {
       const feed = await parser.parseURL(feedInfo.url);
-      for (const entry of feed.items.slice(0, 15)) {
+      console.log(`[RSS OK] ${feedInfo.name}: ${feed.items.length} kayıt bulundu.`);
+
+      for (const entry of feed.items.slice(0, 10)) {
         const link = entry.link;
         if (!link || seen.has(link)) continue;
 
@@ -110,12 +117,17 @@ async function scrapeHtmlSites(seen) {
 
   for (const site of HTML_SITES) {
     try {
-      const resp = await fetch(site.url, { headers: HEADERS });
+      const resp = await fetch(site.url, {
+        headers: HEADERS,
+        signal: AbortSignal.timeout(15000),
+      });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const html = await resp.text();
       const $ = cheerio.load(html);
 
-      const links = $(site.selector).slice(0, 20).toArray();
+      const links = $(site.selector).slice(0, 15).toArray();
+      console.log(`[HTML OK] ${site.name}: ${links.length} link bulundu.`);
+
       for (const el of links) {
         const href = $(el).attr("href");
         const titleRaw = $(el).text().trim();
