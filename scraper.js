@@ -1,47 +1,37 @@
 import fs from "fs";
 import Parser from "rss-parser";
-import * as cheerio from "cheerio";
 
 const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
+const APIFY_TOKEN = process.env.APIFY_TOKEN; // Instagram taraması için
 const STATE_FILE = "seen_links.json";
 
-const HEADERS = {
-  "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-};
+// 1. Takip edilecek Instagram dernek/proje hesapları (başında @ olmadan)
+const INSTAGRAM_ACCOUNTS = [
+  "pigenclikdernegi",
+  "systemandgeneration",
+  "ahalidernegi",
+  "erasmusgram",
+  // İstediğin diğer derneklerin kullanıcı adlarını buraya ekle
+];
 
-// 1. Güvenilir RSS Kaynakları
+// 2. Sadece gerçek ilan veren güvenilir RSS kaynakları
 const FEEDS = [
   {
     name: "Opportunities for Youth",
     url: "https://opportunitiesforyouth.org/feed/",
     isTrSource: false,
   },
-  {
-    name: "Google News (TR Erasmus+)",
-    url: "https://news.google.com/rss/search?q=%22erasmus%2B%22+(%22gen%C3%A7lik+de%C4%9Fi%C5%9Fimi%22+OR+%22kat%C4%B1l%C4%B1mc%C4%B1+%C3%A7a%C4%9Fr%C4%B1s%C4%B1%22)&hl=tr&gl=TR&ceid=TR:tr",
-    isTrSource: true,
-  },
-  {
-    name: "Google News (EN Youth Exchange TR)",
-    url: "https://news.google.com/rss/search?q=%22youth+exchange%22+(%22turkey%22+OR+%22turkiye%22)+erasmus&hl=en-US&gl=US&ceid=US:en",
-    isTrSource: true,
-  },
 ];
 
-// 2. İstersen kendi takip ettiğin derneklerin tarayıcıdan kopyaladığın güncel duyuru linklerini buraya ekleyebilirsin
-const HTML_SITES = [
-  // Örnek format:
-  // { name: "Dernek Adı", url: "https://dernek-sitesi.org/duyurular", selector: "h2 a, h3 a" }
+// Gerçek bir başvuru ilanı olduğunu gösteren kelimeler (haberleri elemek için)
+const CALL_KEYWORDS = [
+  "katılımcı çağrısı", "başvuru", "son başvuru", "form", "katılımcı arıyoruz",
+  "call for participants", "apply now", "deadline", "youth exchange", "ka152", "ka153",
 ];
 
-const PROJECT_KEYWORDS = [
-  "youth exchange", "ka152", "training course", "ka153",
-  "gençlik değişimi", "eğitim kursu", "erasmus+", "katılımcı çağrısı",
-];
-
-const TR_KEYWORDS = ["turkey", "türkiye", "turkiye", "programme countries", "erasmus+ youth", "europe"];
+// Global kaynaklarda Türkiye uygunluğu
+const TR_KEYWORDS = ["turkey", "türkiye", "turkiye", "programme countries"];
 
 function loadSeen() {
   if (fs.existsSync(STATE_FILE)) {
@@ -58,9 +48,10 @@ function escapeHtml(text) {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-function isRelevant(text, isTrSource) {
+function isRelevantCall(text, isTrSource) {
   const lower = text.toLowerCase();
-  if (!PROJECT_KEYWORDS.some((k) => lower.includes(k))) return false;
+  const isCall = CALL_KEYWORDS.some((k) => lower.includes(k));
+  if (!isCall) return false;
   if (isTrSource) return true;
   return TR_KEYWORDS.some((k) => lower.includes(k));
 }
@@ -83,6 +74,53 @@ async function sendTelegram(message) {
   }
 }
 
+async function scrapeInstagram(seen) {
+  if (!APIFY_TOKEN || INSTAGRAM_ACCOUNTS.length === 0) {
+    console.log("[IG] APIFY_TOKEN tanımlı değil, Instagram taraması atlandı.");
+    return 0;
+  }
+
+  let newCount = 0;
+  try {
+    const endpoint = `https://api.apify.com/v2/acts/apify~instagram-post-scraper/run-sync-get-dataset-items?token=${APIFY_TOKEN}`;
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: INSTAGRAM_ACCOUNTS,
+        resultsLimit: 3, // Her hesaptan sadece son 3 gönderiyi çek (krediyi korur)
+      }),
+      signal: AbortSignal.timeout(120000),
+    });
+
+    if (!resp.ok) throw new Error(`Apify HTTP ${resp.status}`);
+    const posts = await resp.json();
+    console.log(`[IG OK] Toplam ${posts.length} gönderi inceleniyor.`);
+
+    for (const post of posts) {
+      const link = post.url;
+      const caption = post.caption || "";
+      const owner = post.ownerUsername || "Instagram";
+
+      if (!link || seen.has(link)) continue;
+
+      if (isRelevantCall(caption, true)) {
+        const snippet = escapeHtml(caption.slice(0, 280)) + (caption.length > 280 ? "..." : "");
+        const msg =
+          `📸 <b>Instagram İlanı (@${owner})</b>\n\n` +
+          `${snippet}\n\n` +
+          `🔗 ${link}`;
+        await sendTelegram(msg);
+        seen.add(link);
+        newCount++;
+      }
+    }
+  } catch (err) {
+    console.error("[IG Hata]:", err.message);
+  }
+  return newCount;
+}
+
 async function scrapeRssFeeds(seen) {
   const parser = new Parser({ timeout: 15000 });
   let newCount = 0;
@@ -97,7 +135,7 @@ async function scrapeRssFeeds(seen) {
         if (!link || seen.has(link)) continue;
 
         const text = `${entry.title || ""} ${entry.contentSnippet || ""}`;
-        if (isRelevant(text, feedInfo.isTrSource)) {
+        if (isRelevantCall(text, feedInfo.isTrSource)) {
           const title = escapeHtml(entry.title || "Başlıksız İlan");
           const msg = `🌍 <b>Yeni Erasmus+ İlanı (${feedInfo.name})</b>\n\n📌 ${title}\n🔗 ${link}`;
           await sendTelegram(msg);
@@ -112,48 +150,9 @@ async function scrapeRssFeeds(seen) {
   return newCount;
 }
 
-async function scrapeHtmlSites(seen) {
-  let newCount = 0;
-
-  for (const site of HTML_SITES) {
-    try {
-      const resp = await fetch(site.url, {
-        headers: HEADERS,
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const html = await resp.text();
-      const $ = cheerio.load(html);
-
-      const links = $(site.selector).slice(0, 15).toArray();
-      console.log(`[HTML OK] ${site.name}: ${links.length} link bulundu.`);
-
-      for (const el of links) {
-        const href = $(el).attr("href");
-        const titleRaw = $(el).text().trim();
-        if (!href || !titleRaw) continue;
-
-        const fullLink = new URL(href, site.url).href;
-        if (seen.has(fullLink)) continue;
-
-        if (isRelevant(titleRaw, true)) {
-          const title = escapeHtml(titleRaw);
-          const msg = `🇹🇷 <b>Dernek İlanı (${site.name})</b>\n\n📌 ${title}\n🔗 ${fullLink}`;
-          await sendTelegram(msg);
-          seen.add(fullLink);
-          newCount++;
-        }
-      }
-    } catch (err) {
-      console.error(`[HTML Hata] ${site.name}:`, err.message);
-    }
-  }
-  return newCount;
-}
-
 async function main() {
   const seen = loadSeen();
-  const totalNew = (await scrapeRssFeeds(seen)) + (await scrapeHtmlSites(seen));
+  const totalNew = (await scrapeInstagram(seen)) + (await scrapeRssFeeds(seen));
 
   if (totalNew > 0) {
     saveSeen(seen);
